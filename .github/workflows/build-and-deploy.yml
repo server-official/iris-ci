@@ -1,7 +1,8 @@
+# Build and deploy workflow
 name: Build tracker feed and deploy Worker
 on:
   repository_dispatch:
-    types: [trigger-tle-update]   # fired by the Worker's own Cloudflare Cron Trigger (worker/index.js scheduled()) -- see SETUP.md. Not using GitHub's `schedule:` here: it's commonly delayed under platform load and gets silently disabled after 60 days of repo inactivity.
+    types: [trigger-tle-update]
   workflow_dispatch:
     inputs:
       backfill_history:
@@ -13,7 +14,7 @@ on:
         type: boolean
         default: false
 permissions:
-  contents: write   # to push refreshed pipeline state back to the PRIVATE repo
+  contents: write
 concurrency:
   group: deploy
   cancel-in-progress: false
@@ -21,24 +22,17 @@ jobs:
   build-and-deploy:
     runs-on: ubuntu-latest
     steps:
-      # 1. Checkout the PUBLIC repo (this repo -- just the workflow itself).
       - name: Checkout public repo
         uses: actions/checkout@v4
         with:
           path: public
-      # 2. Checkout the PRIVATE repo into a sibling folder, authenticated
-      #    with a fine-grained PAT stored as a secret in THIS (public) repo.
-      #    This is where the sensitive pipeline source AND the dashboard
-      #    site source (export/, site/, worker/) all actually live -- none
-      #    of it is ever committed to this public repo's git history. It
-      #    exists only in this job's ephemeral runner filesystem.
       - name: Checkout private repo (sensitive tracker source + site + worker)
         uses: actions/checkout@v4
         with:
-          repository: ${{ vars.PRIVATE_REPO }}     # e.g. "your-org/si-private"
+          repository: ${{ vars.PRIVATE_REPO }}
           token: ${{ secrets.PRIVATE_REPO_PAT }}
           path: private
-          persist-credentials: true   # needed so step 6 can push back with the same token
+          persist-credentials: true
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -50,17 +44,6 @@ jobs:
       - name: Install Python dependencies
         working-directory: private
         run: pip install -r requirements.txt
-      # STYLES-ONLY RUNS (workflow_dispatch -> "styles_only" = true):
-      #   steps 3, 4a, 4b and 5 below are skipped, so nothing is re-fetched,
-      #   re-analysed, alerted on or pushed. Step 4 (export) still runs -- it only
-      #   READS the pipeline state already committed to the private repo -- because
-      #   the Worker deploy replaces the whole asset bundle and the site needs
-      #   public_data.json etc. in it. The deployed data is therefore exactly as
-      #   fresh as the last full run; only your site/ + worker/ changes are new.
-      #   Scheduled (repository_dispatch) runs never set the input, so they always
-      #   do the full run.
-      # 3. Run the actual sensitive pipeline -- USING THIS REPO'S (public,
-      #    free) Actions minutes, not the private repo's.
       - name: Fetch current N2YO TLE data
         if: ${{ github.event.inputs.styles_only != 'true' }}
         working-directory: private
@@ -78,8 +61,6 @@ jobs:
           else
             python pipeline/run_pipeline.py
           fi
-      # 4. Build the sanitized export and drop it straight into the site
-      #    bundle that the Worker will serve post-authentication.
       - name: Export sanitized public_data.json
         working-directory: private
         env:
@@ -95,19 +76,8 @@ jobs:
           echo "===== EARLY WARNING HISTORY ====="
           cat export/out/early_warning_history.json
           echo "================================="
-          # export_public_data.py also writes one small history file per
-          # satellite under export/out/history/ (site/js/panels.js's
-          # showGraphs() fetches these lazily, on demand, only when a
-          # satellite's RPO graph modal is opened -- see loadHistory() in
-          # site/js/data.js). Without this copy, every one of those fetches
-          # 404s against the Worker's static asset bundle, since only
-          # public_data.json itself was ever being deployed.
           rm -rf site/data/history
           cp -r export/out/history site/data/history
-      # 4a. GNSS INTERFERENCE datasets (gpsjam.org ADS-B, NOAA GloTEC, SWPC space weather, Space-Track GNSS TLEs).
-      #     Writes site/data/gnss/ (incrementally -- only new days / frames are fetched; the first run backfills the
-      #     whole gpsjam archive).  Each source is isolated inside `python -m gnss.run`, so one provider being down
-      #     never blocks the deploy.  continue-on-error: the other modes must always ship.
       - name: Build GNSS interference datasets
         if: ${{ github.event.inputs.styles_only != 'true' }}
         working-directory: private
@@ -117,20 +87,7 @@ jobs:
           SPACETRACK_PASS: ${{ secrets.SPACETRACK_PASS }}
           PYTHONUNBUFFERED: "1"
         run: python -m gnss.run
-      # 4b. EARLY WARNING manoeuvre watch: for each GEO satellite of interest,
-      #     look at the satellites within 1 deg longitude of it (the YELLOW
-      #     tripline) and, if any has a freshly confirmed RPO manoeuvre
-      #     (same ar/rpo_adaptive.py detections as the rest of IRIS), send a
-      #     Telegram message via iris-telebot. Needs two repo secrets:
-      #       TELEGRAM_BOT_TOKEN  (iris-telebot's token from @BotFather)
-      #       TELEGRAM_CHAT_ID    (target chat/channel id; comma-separate several)
-      #     Without them it just prints what it would have sent.
-      #     (LEO satellites of interest are reported from Space-Track conjunction
-      #     data -- POC / TCA -- not longitude; see export/early_warning_conjunctions.py.)
-      #     Sent-alert state lives in data/ew_notified.json, committed by step 5 below
-      #     (it already `git add`s data/), so each manoeuvre alerts once.
-      #     continue-on-error: a Telegram hiccup must never block the deploy.
-       
+
       - name: Early Warning manoeuvre notifications (Telegram)
         if: ${{ github.event.inputs.styles_only != 'true' }}
         working-directory: private
@@ -139,12 +96,6 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python export/early_warning_notify.py
-      # 5. Persist the private repo's refreshed state (TLE logs, output/,
-      #    rpo_updates.csv, satellites.csv ranking) back to the PRIVATE
-      #    repo, so the next run has continuity. This is a plain git push,
-      #    NOT a workflow trigger -- it does not consume private Actions
-      #    minutes as long as the private repo's own workflow no longer
-      #    listens on `push` (see SETUP.md, step 2).
       - name: Commit and push updated state to the private repo
         if: ${{ github.event.inputs.styles_only != 'true' }}
         working-directory: private
@@ -159,12 +110,6 @@ jobs:
             git commit -m "Update TLE data + RPO analysis [automated, via public-repo runner]"
             git push
           fi
-      # 6. Deploy the Worker (worker/index.js + the site/ bundle it gates)
-      #    straight from the checked-out private repo. The dashboard's
-      #    HTML/CSS/JS is uploaded to Cloudflare as the Worker's static
-      #    asset bundle -- it is never committed anywhere public, and
-      #    Cloudflare only serves it back out through worker/index.js's
-      #    auth check, never directly.
       - name: Install wrangler
         working-directory: private/worker
         run: npm install
@@ -174,10 +119,6 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: npx wrangler deploy
-      # 7. Keep the Worker's auth + dispatch secrets in sync with the
-      #    GitHub secrets that own them, so changing SITE_PASSWORD (or
-      #    rotating GH_DISPATCH_PAT) in this repo's Settings is the whole
-      #    workflow -- wrangler secret put is idempotent, safe every run.
       - name: Sync secrets to the Worker
         working-directory: private/worker
         env:
