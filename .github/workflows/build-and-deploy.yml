@@ -44,10 +44,12 @@ jobs:
       - name: Install Python dependencies
         working-directory: private
         run: pip install -r requirements.txt
-      - name: Fetch current N2YO TLE data
+      - name: Fetch current TLE data (one bulk Space-Track query, N2YO fallback)
         if: ${{ github.event.inputs.styles_only != 'true' }}
         working-directory: private
         env:
+          SPACETRACK_USER: ${{ secrets.SPACETRACK_USER }}
+          SPACETRACK_PASS: ${{ secrets.SPACETRACK_PASS }}
           N2YO_API_KEY: ${{ secrets.N2YO_API_KEY }}
         run: python fetch_tle.py
       - name: Run RPO analysis pipeline
@@ -127,7 +129,14 @@ jobs:
           SITE_PASSWORD: ${{ secrets.SITE_PASSWORD }}
           SESSION_SECRET: ${{ secrets.SESSION_SECRET }}
           GH_DISPATCH_PAT: ${{ secrets.GH_DISPATCH_PAT }}
+          SPACETRACK_USER: ${{ secrets.SPACETRACK_USER }}
+          SPACETRACK_PASS: ${{ secrets.SPACETRACK_PASS }}
         run: |
           printf '%s' "$SITE_PASSWORD" | sha256sum | awk '{print $1}' | npx wrangler secret put SITE_PASSWORD_SHA256
           printf '%s' "$SESSION_SECRET" | npx wrangler secret put SESSION_SECRET
           printf '%s' "$GH_DISPATCH_PAT" | npx wrangler secret put GH_DISPATCH_PAT
+          # Space-Track credentials for the RPO viewer's /api/tle-history endpoint (skipped when not configured)
+          if [ -n "$SPACETRACK_USER" ] && [ -n "$SPACETRACK_PASS" ]; then
+            printf '%s' "$SPACETRACK_USER" | npx wrangler secret put SPACETRACK_USER
+            printf '%s' "$SPACETRACK_PASS" | npx wrangler secret put SPACETRACK_PASS
+          fi
